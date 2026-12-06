@@ -1,0 +1,159 @@
+
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.24;
+
+interface IPQVerifier {
+    function verify(
+        bytes32 messageHash,
+        bytes calldata signature,
+        bytes calldata publicKey
+    ) external view returns (bool);
+}
+
+contract RWAQuantumLaunchpad {
+
+    address public owner;
+    IPQVerifier public pqVerifier;
+
+    uint256 public projectCount;
+
+    struct Project {
+        string name;
+        string assetType;
+        uint256 target;
+        uint256 raised;
+        uint256 tokenPrice;
+        bool active;
+    }
+
+    mapping(uint256 => Project) public projects;
+    mapping(uint256 => mapping(address => uint256))
+        public investments;
+
+    event ProjectCreated(
+        uint256 indexed id,
+        string name,
+        uint256 target
+    );
+
+    event Invested(
+        uint256 indexed id,
+        address investor,
+        uint256 amount
+    );
+
+    constructor(address verifier) {
+        owner = msg.sender;
+        pqVerifier = IPQVerifier(verifier);
+    }
+
+    modifier onlyOwner() {
+        require(msg.sender == owner, "Not owner");
+        _;
+    }
+
+    // Register RWA project
+    function createProject(
+        string calldata name,
+        string calldata assetType,
+        uint256 target,
+        uint256 tokenPrice
+    ) external onlyOwner {
+
+        require(target > 0, "Invalid target");
+        require(tokenPrice > 0, "Invalid price");
+
+        projectCount++;
+
+        projects[projectCount] = Project({
+            name: name,
+            assetType: assetType,
+            target: target,
+            raised: 0,
+            tokenPrice: tokenPrice,
+            active: true
+        });
+
+        emit ProjectCreated(
+            projectCount,
+            name,
+            target
+        );
+    }
+
+    // PQ-protected investment
+    function invest(
+        uint256 projectId,
+        bytes calldata signature,
+        bytes calldata publicKey
+    ) external payable {
+
+        Project storage p = projects[projectId];
+
+        require(p.active, "Project inactive");
+        require(msg.value > 0, "No ETH sent");
+        require(
+            p.raised + msg.value <= p.target,
+            "Target exceeded"
+        );
+
+        // Bind signature to investor, project and amount
+        bytes32 messageHash = keccak256(
+            abi.encode(
+                block.chainid,
+                address(this),
+                projectId,
+                msg.sender,
+                msg.value
+            )
+        );
+
+        // Verify post-quantum signature
+        require(
+            pqVerifier.verify(
+                messageHash,
+                signature,
+                publicKey
+            ),
+            "Invalid PQ signature"
+        );
+
+        p.raised += msg.value;
+        investments[projectId][msg.sender] += msg.value;
+
+        emit Invested(
+            projectId,
+            msg.sender,
+            msg.value
+        );
+    }
+
+    // Withdraw funds after successful funding
+    function withdraw(uint256 projectId)
+        external
+        onlyOwner
+    {
+        Project storage p = projects[projectId];
+
+        require(
+            p.raised >= p.target,
+            "Target not reached"
+        );
+
+        uint256 amount = p.raised;
+        p.raised = 0;
+
+        (bool success, ) = payable(owner).call{
+            value: amount
+        }("");
+
+        require(success, "Transfer failed");
+    }
+
+    function setProjectStatus(
+        uint256 projectId,
+        bool status
+    ) external onlyOwner {
+        projects[projectId].active = status;
+    }
+}
